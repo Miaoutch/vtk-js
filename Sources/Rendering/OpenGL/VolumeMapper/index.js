@@ -25,6 +25,7 @@ import {
 import { BlendMode } from 'vtk.js/Sources/Rendering/Core/VolumeMapper/Constants';
 
 import {
+  createGraphicsResourceHolds,
   getTransferFunctionsHash,
   getImageDataHash,
 } from 'vtk.js/Sources/Rendering/OpenGL/RenderWindow/resourceSharingHelper';
@@ -67,53 +68,7 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
     );
   }
 
-  // Associate a reference counter to each graphics resource
-  const graphicsResourceReferenceCount = new Map();
-
-  function decreaseGraphicsResourceCount(openGLRenderWindow, coreObject) {
-    if (!coreObject) {
-      return;
-    }
-    const oldCount = graphicsResourceReferenceCount.get(coreObject) ?? 0;
-    const newCount = oldCount - 1;
-    if (newCount <= 0) {
-      openGLRenderWindow.unregisterGraphicsResourceUser(coreObject, publicAPI);
-      graphicsResourceReferenceCount.delete(coreObject);
-    } else {
-      graphicsResourceReferenceCount.set(coreObject, newCount);
-    }
-  }
-
-  function increaseGraphicsResourceCount(openGLRenderWindow, coreObject) {
-    if (!coreObject) {
-      return;
-    }
-    const oldCount = graphicsResourceReferenceCount.get(coreObject) ?? 0;
-    const newCount = oldCount + 1;
-    graphicsResourceReferenceCount.set(coreObject, newCount);
-    if (oldCount <= 0) {
-      openGLRenderWindow.registerGraphicsResourceUser(coreObject, publicAPI);
-    }
-  }
-
-  function replaceGraphicsResource(
-    openGLRenderWindow,
-    oldResourceCoreObject,
-    newResourceCoreObject
-  ) {
-    if (oldResourceCoreObject === newResourceCoreObject) {
-      return;
-    }
-    decreaseGraphicsResourceCount(openGLRenderWindow, oldResourceCoreObject);
-    increaseGraphicsResourceCount(openGLRenderWindow, newResourceCoreObject);
-  }
-
-  function unregisterGraphicsResources(renderWindow) {
-    // Convert to an array using the spread operator as Firefox doesn't support Iterator.forEach()
-    [...graphicsResourceReferenceCount.keys()].forEach((coreObject) =>
-      renderWindow.unregisterGraphicsResourceUser(coreObject, publicAPI)
-    );
-  }
+  const sharedResources = createGraphicsResourceHolds(publicAPI);
 
   publicAPI.buildPass = () => {
     model.zBufferTexture = null;
@@ -140,13 +95,9 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
       model._openGLRenderWindow = publicAPI.getLastAncestorOfType(
         'vtkOpenGLRenderWindow'
       );
-      if (
-        oldOglRenderWindow &&
-        !oldOglRenderWindow.isDeleted() &&
-        oldOglRenderWindow !== model._openGLRenderWindow
-      ) {
+      if (oldOglRenderWindow !== model._openGLRenderWindow) {
         // Unregister the mapper when the render window changes
-        unregisterGraphicsResources(oldOglRenderWindow);
+        sharedResources.releaseAll();
       }
       model.context = model._openGLRenderWindow.getContext();
       model.tris.setOpenGLRenderWindow(model._openGLRenderWindow);
@@ -1226,11 +1177,7 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
         model._animationRateSubscription = null;
       }
     },
-    () => {
-      if (model._openGLRenderWindow) {
-        unregisterGraphicsResources(model._openGLRenderWindow);
-      }
-    },
+    sharedResources.releaseAll,
     publicAPI.delete
   );
 
@@ -1671,12 +1618,11 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
     } else {
       model.opacityTexture = opTex.oglObject;
     }
-    replaceGraphicsResource(
+    sharedResources.hold(
       model._openGLRenderWindow,
-      model._opacityTextureCore,
+      'opacity',
       firstScalarOpacityFunc
     );
-    model._opacityTextureCore = firstScalarOpacityFunc;
 
     // rebuild color tfun?
     const colorTransferFunctions = [];
@@ -1737,12 +1683,11 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
     } else {
       model.colorTexture = cTex.oglObject;
     }
-    replaceGraphicsResource(
+    sharedResources.hold(
       model._openGLRenderWindow,
-      model._colorTextureCore,
+      'color',
       firstColorTransferFunc
     );
-    model._colorTextureCore = firstColorTransferFunc;
 
     // rebuild scalarTextures?
     model.currentValidInputs.forEach(({ imageData, inputIndex }, component) => {
@@ -1752,15 +1697,14 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
       const tex =
         model._openGLRenderWindow.getGraphicsResourceForObject(scalars);
       const scalarsHash = getImageDataHash(imageData, scalars);
-      const reBuildTex =
-        !tex?.oglObject?.getHandle() || tex?.hash !== scalarsHash;
+      const hasTexture = !!tex?.oglObject?.getHandle();
+      const reBuildTex = !hasTexture || tex.hash !== scalarsHash;
 
       const updatedExtents = volumeProperty.getUpdatedExtents();
       if (updatedExtents.length) {
         volumeProperty.setUpdatedExtents([]);
       }
-      const hasUpdatedExtents =
-        !!updatedExtents.length && !!tex?.oglObject?.getHandle();
+      const hasUpdatedExtents = updatedExtents.length > 0 && hasTexture;
 
       if (reBuildTex && !hasUpdatedExtents) {
         const newScalarTexture = vtkOpenGLTexture.newInstance();
@@ -1800,12 +1744,11 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
         });
       }
 
-      replaceGraphicsResource(
+      sharedResources.hold(
         model._openGLRenderWindow,
-        model._scalarTexturesCore[component],
+        `scalars${component}`,
         scalars
       );
-      model._scalarTexturesCore[component] = scalars;
     });
 
     // rebuild label outline thickness texture?
@@ -1866,12 +1809,11 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
     } else {
       model.labelOutlineThicknessTexture = lTex.oglObject;
     }
-    replaceGraphicsResource(
+    sharedResources.hold(
       model._openGLRenderWindow,
-      model._labelOutlineThicknessTextureCore,
+      'labelOutlineThickness',
       labelOutlineThicknessArray
     );
-    model._labelOutlineThicknessTextureCore = labelOutlineThicknessArray;
 
     // rebuild the CABO?
     if (!model.tris.getCABO().getElementCount()) {
@@ -1921,13 +1863,9 @@ const DEFAULT_VALUES = {
   context: null,
   VBOBuildTime: null,
   scalarTextures: [],
-  _scalarTexturesCore: [],
   opacityTexture: null,
-  _opacityTextureCore: null,
   colorTexture: null,
-  _colorTextureCore: null,
   labelOutlineThicknessTexture: null,
-  _labelOutlineThicknessTextureCore: null,
   jitterTexture: null,
   tris: null,
   framebuffer: null,

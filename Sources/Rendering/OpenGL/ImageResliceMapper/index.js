@@ -34,6 +34,7 @@ import {
 } from 'vtk.js/Sources/Rendering/Core/ImageResliceMapper/ResliceGeometryHelper';
 
 import {
+  createGraphicsResourceHolds,
   getTransferFunctionsHash,
   getImageDataHash,
 } from 'vtk.js/Sources/Rendering/OpenGL/RenderWindow/resourceSharingHelper';
@@ -78,54 +79,12 @@ function vtkOpenGLImageResliceMapper(publicAPI, model) {
   // Set our className
   model.classHierarchy.push('vtkOpenGLImageResliceMapper');
 
-  // Associate a reference counter to each graphics resource
-  const graphicsResourceReferenceCount = new Map();
-
-  function decreaseGraphicsResourceCount(openGLRenderWindow, coreObject) {
-    if (!coreObject) {
-      return;
-    }
-    const oldCount = graphicsResourceReferenceCount.get(coreObject) ?? 0;
-    const newCount = oldCount - 1;
-    if (newCount <= 0) {
-      openGLRenderWindow.unregisterGraphicsResourceUser(coreObject, publicAPI);
-      graphicsResourceReferenceCount.delete(coreObject);
-    } else {
-      graphicsResourceReferenceCount.set(coreObject, newCount);
-    }
-  }
-
-  function increaseGraphicsResourceCount(openGLRenderWindow, coreObject) {
-    if (!coreObject) {
-      return;
-    }
-    const oldCount = graphicsResourceReferenceCount.get(coreObject) ?? 0;
-    const newCount = oldCount + 1;
-    graphicsResourceReferenceCount.set(coreObject, newCount);
-    if (oldCount <= 0) {
-      openGLRenderWindow.registerGraphicsResourceUser(coreObject, publicAPI);
-    }
-  }
-
-  function replaceGraphicsResource(
-    openGLRenderWindow,
-    oldResourceCoreObject,
-    newResourceCoreObject
-  ) {
-    if (oldResourceCoreObject === newResourceCoreObject) {
-      return;
-    }
-    decreaseGraphicsResourceCount(openGLRenderWindow, oldResourceCoreObject);
-    increaseGraphicsResourceCount(openGLRenderWindow, newResourceCoreObject);
-  }
+  const sharedResources = createGraphicsResourceHolds(publicAPI);
 
   function unregisterGraphicsResources(renderWindow) {
     // The tris helper is not shared
     model.tris.releaseGraphicsResources(renderWindow);
-    // Convert to an array using the spread operator as Firefox doesn't support Iterator.forEach()
-    [...graphicsResourceReferenceCount.keys()].forEach((coreObject) =>
-      renderWindow.unregisterGraphicsResourceUser(coreObject, publicAPI)
-    );
+    sharedResources.releaseAll();
     // The default lookup textures are not shared
     [model._defaultColorTexture, model._defaultPwfTexture].forEach((entry) =>
       entry?.oglObject.releaseGraphicsResources(renderWindow)
@@ -346,15 +305,9 @@ function vtkOpenGLImageResliceMapper(publicAPI, model) {
     );
   };
 
-  // Register current inputs first so reordered inputs retain their textures.
+  // One slot holds every input, so reordered inputs retain their textures.
   function holdScalarTextures(scalarsInUse) {
-    scalarsInUse.forEach((scalars) =>
-      increaseGraphicsResourceCount(model._openGLRenderWindow, scalars)
-    );
-    model._scalarTexturesCore.forEach((scalars) =>
-      decreaseGraphicsResourceCount(model._openGLRenderWindow, scalars)
-    );
-    model._scalarTexturesCore = scalarsInUse;
+    sharedResources.hold(model._openGLRenderWindow, 'scalars', ...scalarsInUse);
     model.scalarTextures.splice(scalarsInUse.length);
   }
 
@@ -367,16 +320,15 @@ function vtkOpenGLImageResliceMapper(publicAPI, model) {
       const tex =
         model._openGLRenderWindow.getGraphicsResourceForObject(scalars);
       const scalarsHash = getImageDataHash(imageData, scalars);
-      const reBuildTex =
-        !tex?.oglObject?.getHandle() || tex?.hash !== scalarsHash;
+      const hasTexture = !!tex?.oglObject?.getHandle();
+      const reBuildTex = !hasTexture || tex.hash !== scalarsHash;
 
       const actorProperty = actorProperties[inputIndex];
       const updatedExtents = actorProperty?.getUpdatedExtents() ?? [];
       if (updatedExtents.length) {
         actorProperty.setUpdatedExtents([]);
       }
-      const hasUpdatedExtents =
-        !!updatedExtents.length && !!tex?.oglObject?.getHandle();
+      const hasUpdatedExtents = updatedExtents.length > 0 && hasTexture;
 
       if (reBuildTex && !hasUpdatedExtents) {
         const newScalarTexture = vtkOpenGLTexture.newInstance();
@@ -536,12 +488,11 @@ function vtkOpenGLImageResliceMapper(publicAPI, model) {
     } else {
       model.colorTexture = cTex.oglObject;
     }
-    replaceGraphicsResource(
+    sharedResources.hold(
       model._openGLRenderWindow,
-      model._colorTextureCore,
+      'color',
       firstColorTransferFunc
     );
-    model._colorTextureCore = firstColorTransferFunc;
 
     // Build piecewise function buffer.  This buffer is used either
     // for component weighting or opacity, depending on whether we're
@@ -649,12 +600,7 @@ function vtkOpenGLImageResliceMapper(publicAPI, model) {
     } else {
       model.pwfTexture = pwfTex.oglObject;
     }
-    replaceGraphicsResource(
-      model._openGLRenderWindow,
-      model._pwfTextureCore,
-      firstPwFunc
-    );
-    model._pwfTextureCore = firstPwFunc;
+    sharedResources.hold(model._openGLRenderWindow, 'opacity', firstPwFunc);
 
     // Build label outline textures if needed (2D textures for per-labelmap settings)
     if (model.labelOutlineProperties.length > 0) {
@@ -2090,11 +2036,8 @@ const DEFAULT_VALUES = {
   lastSlabTrapezoidIntegration: 0,
   lastSlabType: -1,
   scalarTextures: [],
-  _scalarTexturesCore: [],
   colorTexture: null,
-  _colorTextureCore: null,
   pwfTexture: null,
-  _pwfTextureCore: null,
   _defaultColorTexture: null,
   _defaultPwfTexture: null,
   labelOutlineProperties: [],

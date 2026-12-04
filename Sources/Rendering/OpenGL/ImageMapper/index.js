@@ -15,7 +15,10 @@ import {
 } from 'vtk.js/Sources/Rendering/OpenGL/Texture/Constants';
 import { InterpolationType } from 'vtk.js/Sources/Rendering/Core/ImageProperty/Constants';
 
-import { getTransferFunctionsHash } from 'vtk.js/Sources/Rendering/OpenGL/RenderWindow/resourceSharingHelper';
+import {
+  createGraphicsResourceHolds,
+  getTransferFunctionsHash,
+} from 'vtk.js/Sources/Rendering/OpenGL/RenderWindow/resourceSharingHelper';
 
 import vtkPolyDataVS from 'vtk.js/Sources/Rendering/OpenGL/glsl/vtkPolyDataVS.glsl';
 import vtkPolyDataFS from 'vtk.js/Sources/Rendering/OpenGL/glsl/vtkPolyDataFS.glsl';
@@ -54,17 +57,7 @@ function vtkOpenGLImageMapper(publicAPI, model) {
   // Set our className
   model.classHierarchy.push('vtkOpenGLImageMapper');
 
-  // The window frees a shared texture once no mapper holds its core object, so
-  // the mapper holds the one it draws with whether it built it or found it
-  // cached.
-  function holdSharedResource(renderWindow, key, coreObject) {
-    if (model[key] === coreObject) {
-      return;
-    }
-    renderWindow.registerGraphicsResourceUser(coreObject, publicAPI);
-    renderWindow.unregisterGraphicsResourceUser(model[key], publicAPI);
-    model[key] = coreObject;
-  }
+  const sharedResources = createGraphicsResourceHolds(publicAPI);
 
   publicAPI.releaseGraphicsResources = (
     renderWindow = model._openGLRenderWindow
@@ -82,12 +75,7 @@ function vtkOpenGLImageMapper(publicAPI, model) {
     model._defaultColorTexture = null;
     model._defaultPwfTexture = null;
     // All these other resources are shared
-    [
-      '_colorTransferFunc',
-      '_pwFunc',
-      '_labelOutlineThicknessArray',
-      '_labelOutlineOpacity',
-    ].forEach((key) => holdSharedResource(renderWindow, key, null));
+    sharedResources.releaseAll();
     // Upload the scalar texture and quad again on the next render
     model.VBOBuildString = null;
   };
@@ -1092,9 +1080,9 @@ function vtkOpenGLImageMapper(publicAPI, model) {
     } else {
       model.colorTexture = cTex.oglObject;
     }
-    holdSharedResource(
+    sharedResources.hold(
       model._openGLRenderWindow,
-      '_colorTransferFunc',
+      'color',
       firstColorTransferFunc
     );
 
@@ -1205,7 +1193,7 @@ function vtkOpenGLImageMapper(publicAPI, model) {
     } else {
       model.pwfTexture = pwfTex.oglObject;
     }
-    holdSharedResource(model._openGLRenderWindow, '_pwFunc', firstPwFunc);
+    sharedResources.hold(model._openGLRenderWindow, 'opacity', firstPwFunc);
 
     if (actor.getProperty().getUseLabelOutline()) {
       // Build outline thickness + opacity buffers
@@ -1524,9 +1512,9 @@ function vtkOpenGLImageMapper(publicAPI, model) {
     } else {
       model.labelOutlineOpacityTexture = lTex.oglObject;
     }
-    holdSharedResource(
+    sharedResources.hold(
       model._openGLRenderWindow,
-      '_labelOutlineOpacity',
+      'labelOutlineOpacity',
       labelOutlineOpacity
     );
   };
@@ -1596,9 +1584,9 @@ function vtkOpenGLImageMapper(publicAPI, model) {
     } else {
       model.labelOutlineThicknessTexture = lTex.oglObject;
     }
-    holdSharedResource(
+    sharedResources.hold(
       model._openGLRenderWindow,
-      '_labelOutlineThicknessArray',
+      'labelOutlineThickness',
       labelOutlineThicknessArray
     );
   };
@@ -1644,10 +1632,6 @@ const DEFAULT_VALUES = {
   lastHaveSeenDepthRequest: false,
   haveSeenDepthRequest: false,
   lastTextureComponents: 0,
-  // _scalars: null,
-  // _colorTransferFunc: null,
-  // _pwFunc: null,
-  // _labelOutlineThicknessArray: null,
   // _defaultColorTexture: null,
   // _defaultPwfTexture: null,
 };
